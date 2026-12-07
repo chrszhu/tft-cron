@@ -9,12 +9,16 @@ and new_set.py can import it without pulling in refresh.py's heavy deps
 contract:
 
     active set  =  TFT_ACTIVE_SET env var
-                >  newest set number published by CommunityDragon
+                >  newest live set we can build (CDragon's newest, or a newer set
+                   Data Dragon shows live when MetaTFT's lookup can stand in for
+                   CDragon's catalog)
                 >  DEFAULT_ACTIVE_SET
 """
 from __future__ import annotations
 
 import os
+import re
+from collections import Counter
 from typing import Optional
 
 try:
@@ -28,6 +32,10 @@ DATA_DIR = os.path.join(ROOT, "public", "data")
 
 CDRAGON_TFT = "https://raw.communitydragon.org/latest/cdragon/tft/en_us.json"
 CDRAGON_PBE_TFT = "https://raw.communitydragon.org/pbe/cdragon/tft/en_us.json"
+DDRAGON_VERSIONS_URL = "https://ddragon.leagueoflegends.com/api/versions.json"
+DDRAGON_CDN = "https://ddragon.leagueoflegends.com/cdn"
+METATFT_LOOKUP_URL = "https://data.metatft.com/lookups/TFTSet{set}_latest_en_us.json"
+METATFT_HEADERS = {"User-Agent": "Mozilla/5.0", "Referer": "https://www.metatft.com/"}
 DEFAULT_ACTIVE_SET = 18
 
 
@@ -39,7 +47,7 @@ def detect_latest_cdragon_set(include_pbe: bool = False) -> Optional[int]:
     best: Optional[int] = None
     for url in urls:
         try:
-            resp = requests.get(url, timeout=30)
+            resp = requests.get(url, timeout=120)
             resp.raise_for_status()
             nums = [s.get("number") for s in resp.json().get("setData", [])
                     if isinstance(s.get("number"), int)]
@@ -50,6 +58,52 @@ def detect_latest_cdragon_set(include_pbe: bool = False) -> Optional[int]:
     return best
 
 
+def _set_num_from_id(api: str) -> Optional[int]:
+    """Set number in a champion id: TFT14_Ahri / DA_19_Ahri / DA_Alune19 → 14/19/19."""
+    m = (re.match(r"^(?:TFT|DA_)(\d+)_", api or "")
+         or re.search(r"(\d+)(?:_[A-Za-z]+)?$", api or ""))
+    n = int(m.group(1)) if m else 0
+    return n if 0 < n < 100 else None
+
+
+def detect_latest_ddragon_set() -> Optional[int]:
+    """Set number of the champions in Data Dragon's newest live patch, or None."""
+    if requests is None:
+        return None
+    try:
+        v = requests.get(DDRAGON_VERSIONS_URL, timeout=30).json()[0]
+        champs = requests.get(f"{DDRAGON_CDN}/{v}/data/en_US/tft-champion.json",
+                              timeout=30).json().get("data") or {}
+    except Exception:
+        return None
+    counts = Counter(n for n in (_set_num_from_id(k) for k in champs) if n)
+    if not counts:
+        return None
+    n, c = counts.most_common(1)[0]
+    return n if c >= 20 else None
+
+
+def metatft_lookup_available(set_num: int) -> bool:
+    """Whether MetaTFT publishes a static lookup (catalog) for the set."""
+    if requests is None:
+        return False
+    try:
+        r = requests.get(METATFT_LOOKUP_URL.format(set=set_num),
+                         headers=METATFT_HEADERS, timeout=120)
+        return r.ok and bool(r.json().get("units"))
+    except Exception:
+        return False
+
+
+def detect_latest_live_set() -> Optional[int]:
+    """Newest set we can build (mirrors refresh.detect_latest_live_set)."""
+    cd = detect_latest_cdragon_set()
+    dd = detect_latest_ddragon_set()
+    if dd and (cd is None or dd > cd) and metatft_lookup_available(dd):
+        return dd
+    return cd
+
+
 def resolve_active_set(force: Optional[int] = None) -> int:
     """TFT set the tooling should target (see module docstring for priority)."""
     if force:
@@ -57,7 +111,7 @@ def resolve_active_set(force: Optional[int] = None) -> int:
     env = os.environ.get("TFT_ACTIVE_SET", "").strip()
     if env.isdigit() and int(env) > 0:
         return int(env)
-    return detect_latest_cdragon_set() or DEFAULT_ACTIVE_SET
+    return detect_latest_live_set() or DEFAULT_ACTIVE_SET
 
 
 # ── Per-set file paths ───────────────────────────────────────────────────────
