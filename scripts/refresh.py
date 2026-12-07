@@ -78,6 +78,15 @@ logging.basicConfig(level=logging.WARNING)
 
 # ── Constants ─────────────────────────────────────────────────────────────────
 CDRAGON_BASE = "https://raw.communitydragon.org/latest/cdragon/tft/en_us.json"
+# CDragon's TFT file is ~25 MB; give it more room than ordinary API calls.
+CDRAGON_TIMEOUT = 120
+# Fallback catalog sources for a set that is live but not yet on CDragon (CDragon
+# can lag a launch by days): Riot's Data Dragon (official; names, costs, icons
+# for the live patch) + MetaTFT's per-set lookup (traits, ranges, item recipes,
+# augment text, Team Planner codes).
+DDRAGON_VERSIONS_URL = "https://ddragon.leagueoflegends.com/api/versions.json"
+DDRAGON_CDN = "https://ddragon.leagueoflegends.com/cdn"
+METATFT_LOOKUP_URL = "https://data.metatft.com/lookups/TFTSet{set}_latest_en_us.json"
 ALLOWED_TIERS = {"challenger", "grandmaster", "master"}
 MAX_RETRIES = 5
 BASE_DELAY = 1.0
@@ -122,19 +131,20 @@ DEFAULT_ACTIVE_SET = 18
 # ── Active-set resolution ─────────────────────────────────────────────────────
 # One resolver for "which TFT set are we building?", so onboarding a new set is a
 # single config change (or automatic) instead of editing scattered constants.
-#   Priority:  TFT_ACTIVE_SET env var  >  newest set published by CDragon  >
+#   Priority:  TFT_ACTIVE_SET env var  >  newest live set we can build  >
 #              DEFAULT_ACTIVE_SET
-# The env var is how the cron pins the set (GitHub repo variable TFT_ACTIVE_SET);
-# CDragon auto-detect means a new set is picked up with zero code changes once
-# Riot publishes it. Result is cached for the process.
+# The env var is how the cron pins the set (GitHub repo variable TFT_ACTIVE_SET).
+# "Newest live set" is CDragon's newest, or a newer set Data Dragon shows live when
+# MetaTFT's lookup can stand in for CDragon (see detect_latest_live_set), so a new
+# set is picked up with zero code changes. Result is cached for the process.
 _RESOLVED_ACTIVE_SET: Optional[int] = None
 
 
 def detect_latest_cdragon_set() -> Optional[int]:
     """Highest TFT set number CommunityDragon currently publishes, or None if the
-    catalog can't be fetched. This is what makes future set launches automatic."""
+    catalog can't be fetched."""
     try:
-        resp = requests.get(CDRAGON_BASE, timeout=FETCH_TIMEOUT)
+        resp = requests.get(CDRAGON_BASE, timeout=CDRAGON_TIMEOUT)
         resp.raise_for_status()
         sets = resp.json().get("setData", [])
         nums = [s.get("number") for s in sets if isinstance(s.get("number"), int)]
@@ -142,6 +152,87 @@ def detect_latest_cdragon_set() -> Optional[int]:
     except Exception as e:
         print(f"[set] CDragon set detection failed ({e})")
         return None
+
+
+def _set_num_from_id(api: str) -> Optional[int]:
+    """Set number embedded in a champion id: TFT14_Ahri, DA_19_Ahri, DA_Alune19,
+    DA_KogMaw18_AD → 14 / 19 / 19 / 18."""
+    m = (re.match(r"^(?:TFT|DA_)(\d+)_", api or "")
+         or re.search(r"(\d+)(?:_[A-Za-z]+)?$", api or ""))
+    n = int(m.group(1)) if m else 0
+    return n if 0 < n < 100 else None
+
+
+_DDRAGON_TFT: Optional[dict] = None
+
+
+def _ddragon_tft() -> dict:
+    """Data Dragon TFT data for the newest live patch:
+    {version, champion, trait, item, augments} (each an id → entry map). {} on failure."""
+    global _DDRAGON_TFT
+    if _DDRAGON_TFT is not None:
+        return _DDRAGON_TFT
+    out: dict = {}
+    try:
+        v = requests.get(DDRAGON_VERSIONS_URL, timeout=FETCH_TIMEOUT).json()[0]
+        out["version"] = v
+        for kind in ("champion", "trait", "item", "augments"):
+            r = requests.get(f"{DDRAGON_CDN}/{v}/data/en_US/tft-{kind}.json", timeout=FETCH_TIMEOUT)
+            r.raise_for_status()
+            out[kind] = r.json().get("data") or {}
+    except Exception as e:
+        print(f"[ddragon] fetch failed ({e})")
+        out = {}
+    _DDRAGON_TFT = out
+    return out
+
+
+def detect_latest_ddragon_set() -> Optional[int]:
+    """Set number of the champions in Data Dragon's newest live patch (Data Dragon
+    only carries the live set), or None."""
+    from collections import Counter
+    champs = _ddragon_tft().get("champion") or {}
+    counts = Counter(n for n in (_set_num_from_id(k) for k in champs) if n)
+    if not counts:
+        return None
+    n, c = counts.most_common(1)[0]
+    return n if c >= 20 else None
+
+
+_METATFT_LOOKUPS: dict = {}
+
+
+def _metatft_lookup(set_num: int) -> Optional[dict]:
+    """MetaTFT's static lookup for a set (units/traits/items/augments), or None."""
+    if set_num in _METATFT_LOOKUPS:
+        return _METATFT_LOOKUPS[set_num]
+    data = None
+    try:
+        r = requests.get(METATFT_LOOKUP_URL.format(set=set_num),
+                         headers=METATFT_HEADERS, timeout=CDRAGON_TIMEOUT)
+        r.raise_for_status()
+        data = r.json()
+        if not data.get("units"):
+            data = None
+    except Exception as e:
+        print(f"[metatft] lookup for Set {set_num} unavailable ({e})")
+    _METATFT_LOOKUPS[set_num] = data
+    return data
+
+
+def detect_latest_live_set() -> Optional[int]:
+    """Newest set we can actually build: CDragon's newest, or a newer live set from
+    Data Dragon when MetaTFT's lookup can stand in for the missing CDragon catalog."""
+    cd = detect_latest_cdragon_set()
+    dd = detect_latest_ddragon_set()
+    if dd and (cd is None or dd > cd):
+        if _metatft_lookup(dd):
+            print(f"[set] Set {dd} is live (Data Dragon) but not on CDragon ({cd}); "
+                  f"using the MetaTFT + Data Dragon catalog fallback")
+            return dd
+        print(f"[set] WARNING: Set {dd} is live (Data Dragon) but no catalog source "
+              f"has it yet; staying on Set {cd}")
+    return cd
 
 
 def resolve_active_set(force: Optional[int] = None) -> int:
@@ -160,10 +251,10 @@ def resolve_active_set(force: Optional[int] = None) -> int:
         _RESOLVED_ACTIVE_SET = int(env)
         print(f"[set] active set = {_RESOLVED_ACTIVE_SET} (TFT_ACTIVE_SET env)")
         return _RESOLVED_ACTIVE_SET
-    detected = detect_latest_cdragon_set()
+    detected = detect_latest_live_set()
     _RESOLVED_ACTIVE_SET = detected or DEFAULT_ACTIVE_SET
     print(f"[set] active set = {_RESOLVED_ACTIVE_SET} "
-          f"({'CDragon latest' if detected else 'default fallback'})")
+          f"({'newest live set' if detected else 'default fallback'})")
     return _RESOLVED_ACTIVE_SET
 
 # ── DB connection (DuckDB, local file) ────────────────────────────────────────
@@ -350,21 +441,115 @@ def _available_sets(platform: str, tier: str) -> list:
 
 
 # ── CDragon catalog ───────────────────────────────────────────────────────────
+def _render_metatft_desc(desc: str, curve: Optional[dict]) -> str:
+    """MetaTFT description → plain text, filling <TFTCurveTable row="X"/> from
+    curveValues ({row: [[level, value], ...]}) and stripping the other markup."""
+    curve = curve or {}
+
+    def fill(m: re.Match) -> str:
+        attrs = m.group(1)
+        row = re.search(r'row="([^"]+)"', attrs)
+        pct = "percent" in (re.search(r'format="([^"]+)"', attrs) or [None, ""])[1]
+        vals = [p[1] for p in curve.get(row.group(1) if row else "", [])
+                if isinstance(p, (list, tuple)) and len(p) > 1 and isinstance(p[1], (int, float))]
+        if not vals:
+            return "?"
+        out = []
+        for v in dict.fromkeys(vals):
+            if pct and abs(v) <= 5:
+                v *= 100
+            v = round(v, 1)
+            out.append((str(int(v)) if v == int(v) else str(v)) + ("%" if pct else ""))
+        return "/".join(out)
+
+    s = re.sub(r"<TFTCurveTable([^>]*)/>", fill, desc or "")
+    s = re.sub(r"<br\s*/?>", " ", s, flags=re.IGNORECASE)
+    s = re.sub(r"<[^>]+>", "", s)
+    return re.sub(r"\s+", " ", s).strip()
+
+
+def _metatft_as_cdragon(active_set: int) -> Optional[tuple]:
+    """(data, set_data) shaped like CDragon's TFT payload, built from MetaTFT's
+    lookup + Data Dragon icons — for a set CDragon hasn't published yet."""
+    lk = _metatft_lookup(active_set)
+    if not lk:
+        return None
+    dd = _ddragon_tft()
+
+    def icon(kind: str, api: str) -> Optional[str]:
+        img = ((dd.get(kind) or {}).get(api) or {}).get("image") or {}
+        fname = img.get("icon") if kind == "champion" else img.get("full")
+        if not (fname and img.get("group") and dd.get("version")):
+            return None
+        return f"{DDRAGON_CDN}/{dd['version']}/img/{img['group']}/{fname}"
+
+    rarity_tier = {"silver": 1, "gold": 2, "prismatic": 3}
+    items: list = []
+    for it in lk.get("items") or []:
+        api = it.get("apiName") or ""
+        items.append({
+            "apiName": api, "name": it.get("name") or "", "icon": icon("item", api),
+            "composition": it.get("composition") or [],
+        })
+    augments: list = []
+    for a in lk.get("augments") or []:
+        api = a.get("apiName") or ""
+        ic = icon("augments", api)
+        items.append({
+            "apiName": api, "name": a.get("name") or "", "icon": ic, "isAugment": True,
+            "desc": _render_metatft_desc(a.get("desc"), a.get("curveValues")), "effects": {},
+        })
+        augments.append({"apiName": api, "name": a.get("name") or "", "iconPath": ic,
+                         "tier": rarity_tier.get((a.get("rarity") or "").lower())})
+    # Alternate forms (Elise spider, Nidalee cougar, …) aren't in Data Dragon under
+    # their own ids; reuse the base form's icon by display name.
+    icon_by_name = {}
+    for cid, c in (dd.get("champion") or {}).items():
+        icon_by_name.setdefault(c.get("name") or "", icon("champion", cid))
+    champions: list = []
+    for u in lk.get("units") or []:
+        api = u.get("apiName") or ""
+        aliases = [api, *(u.get("assetNames") or [])]
+        ic = (next((i for i in (icon("champion", x) for x in aliases) if i), None)
+              or icon_by_name.get(u.get("name") or ""))
+        base = {"name": u.get("name") or "", "tileIcon": ic, "cost": u.get("cost", 0),
+                "stats": {"range": (u.get("stats") or {}).get("range")}}
+        # Index every alias so match ids resolve whichever form Riot uses.
+        for alias in dict.fromkeys(aliases):
+            if alias:
+                champions.append({**base, "apiName": alias})
+    traits = [{"apiName": t.get("apiName") or "", "name": t.get("name") or "",
+               "icon": icon("trait", t.get("apiName") or "")}
+              for t in lk.get("traits") or []]
+    set_data = {"number": active_set, "traits": traits, "champions": champions}
+    return {"items": items, "augments": augments, "setData": [set_data]}, set_data
+
+
 def _fetch_catalog(active_set: int) -> dict:
-    """Fetch trait/unit/item/augment name+icon maps from CDragon."""
+    """Fetch trait/unit/item/augment name+icon maps from CDragon, falling back to
+    MetaTFT + Data Dragon when CDragon doesn't have the set yet."""
     print("[catalog] Fetching from CDragon...")
+    data: Optional[dict] = None
     try:
-        resp = requests.get(CDRAGON_BASE, timeout=30)
+        resp = requests.get(CDRAGON_BASE, timeout=CDRAGON_TIMEOUT)
         resp.raise_for_status()
         data = resp.json()
     except Exception as e:
-        print(f"[catalog] WARNING: CDragon fetch failed ({e}), names may be humanized")
-        return {"items": {}, "traits": {}, "units": {}, "augments": {}}
+        print(f"[catalog] WARNING: CDragon fetch failed ({e})")
 
-    sets = data.get("setData", [])
+    sets = (data or {}).get("setData", [])
     set_data = next((s for s in sets if s.get("number") == active_set), None)
     if not set_data:
-        set_data = max(sets, key=lambda s: s.get("number", 0), default={})
+        fallback = _metatft_as_cdragon(active_set)
+        if fallback:
+            print(f"[catalog] Set {active_set} not on CDragon — using MetaTFT lookup "
+                  f"+ Data Dragon icons")
+            data, set_data = fallback
+        elif data is None:
+            print("[catalog] WARNING: no catalog source available, names may be humanized")
+            return {"items": {}, "traits": {}, "units": {}, "augments": {}}
+        else:
+            set_data = max(sets, key=lambda s: s.get("number", 0), default={})
 
     items: dict = {}
     item_roles: dict = {}  # norm(displayName) → net offensive(+)/defensive(−) score
@@ -377,7 +562,7 @@ def _fetch_catalog(active_set: int) -> dict:
             entry = {"name": name, "iconUrl": _normalize_icon(icon)}
             # Augments carry a description + effect values in CDragon's items
             # list; keep them so augment tooltips can show what each one does.
-            if "augment" in api.lower():
+            if item.get("isAugment") or "augment" in api.lower():
                 entry["desc"] = item.get("desc") or ""
                 entry["effects"] = item.get("effects") or {}
             items[api] = entry
@@ -481,14 +666,13 @@ def _fetch_team_planner(active_set: int) -> dict:
     The in-game Team Planner code is built from these per-champion codes; see
     _team_code(). Returns {} if the set isn't published yet on CDragon.
     """
+    entries: list = []
     try:
         resp = requests.get(TEAM_PLANNER_URL, timeout=30)
         resp.raise_for_status()
-        data = resp.json()
+        entries = resp.json().get(f"TFTSet{active_set}") or []
     except Exception as e:
-        print(f"[teamplanner] fetch failed ({e}); team codes disabled")
-        return {}
-    entries = data.get(f"TFTSet{active_set}") or []
+        print(f"[teamplanner] CDragon fetch failed ({e})")
     code_by_name: dict = {}
     for it in entries:
         name = it.get("display_name") or ""
@@ -496,7 +680,15 @@ def _fetch_team_planner(active_set: int) -> dict:
         if name and isinstance(code, int):
             # First-wins so the canonical variant keeps the slot (e.g. Akali).
             code_by_name.setdefault(_norm_key(name), code)
-    print(f"[teamplanner] {len(code_by_name)} champion codes for set {active_set}")
+    source = "CDragon"
+    if not code_by_name:
+        # MetaTFT's codeValue is the same Team Planner code (verified 68/68 on Set 18).
+        for u in (_metatft_lookup(active_set) or {}).get("units") or []:
+            name, code = u.get("name") or "", u.get("codeValue")
+            if name and str(code).isdigit() and int(code) > 0:
+                code_by_name.setdefault(_norm_key(name), int(code))
+        source = "MetaTFT"
+    print(f"[teamplanner] {len(code_by_name)} champion codes for set {active_set} ({source})")
     return code_by_name
 
 
@@ -560,6 +752,8 @@ def _team_code_units(board_units: list, unit_data: dict, total: int,
 def _normalize_icon(path: str) -> Optional[str]:
     if not path:
         return None
+    if path.startswith(("http://", "https://")):
+        return path
     # CDragon paths use ASSETS/... (capital) and .tex extension;
     # lowercase everything and swap .tex → .png to get a valid URL.
     path = path.lower().replace("\\", "/")
