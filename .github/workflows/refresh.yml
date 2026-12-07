@@ -73,14 +73,18 @@ jobs:
 
       # ── Resolve the active set autonomously ──────────────────────────────────
       # Manual override (repo variable TFT_ACTIVE_SET) wins if set; otherwise
-      # auto-detect the newest set CommunityDragon publishes on LIVE servers.
-      # This is what lets a new set onboard itself with no human in the loop:
-      # once Riot ships Set N to live (and CDragon ingests it), this flips to N.
+      # auto-detect the newest live set we can build: CDragon's newest, or a newer
+      # set Riot's Data Dragon shows live when MetaTFT's lookup can stand in for
+      # CDragon's catalog (CDragon can lag a launch by days). This is what lets a
+      # new set onboard itself with no human in the loop.
       # The downstream "degraded snapshot" guardrail still gates the actual push,
       # so a new set only goes live once its comps + ladder data are good enough.
+      # If a newer set is live but can't be built yet, send an alert instead of
+      # silently refreshing the old set.
       - name: Resolve active set
         env:
           OVERRIDE: ${{ vars.TFT_ACTIVE_SET }}
+          NTFY_TOPIC: ${{ vars.NTFY_TOPIC || 'tft-cron-alert' }}
         run: |
           ACTIVE_SET="$(TFT_ACTIVE_SET="${OVERRIDE}" python3 -c 'import sys; sys.path.insert(0,"scripts"); import set_config; print(set_config.resolve_active_set())')"
           case "$ACTIVE_SET" in
@@ -89,11 +93,21 @@ jobs:
           if [ -n "${OVERRIDE}" ]; then
             echo "Active set = $ACTIVE_SET (manual override via TFT_ACTIVE_SET variable)"
           else
-            echo "Active set = $ACTIVE_SET (auto-detected newest live CDragon set)"
+            echo "Active set = $ACTIVE_SET (auto-detected newest live set)"
           fi
           echo "TFT_ACTIVE_SET=$ACTIVE_SET" >> "$GITHUB_ENV"
 
+          LIVE_SET="$(python3 -c 'import sys; sys.path.insert(0,"scripts"); import set_config; print(set_config.detect_latest_ddragon_set() or "")')"
+          if [ -z "${OVERRIDE}" ] && [ -n "$LIVE_SET" ] && [ "$LIVE_SET" -gt "$ACTIVE_SET" ]; then
+            echo "::warning::Set $LIVE_SET is live but no catalog source has it yet; building Set $ACTIVE_SET"
+            curl -s -X POST "https://ntfy.sh/${NTFY_TOPIC}" \
+              -H "Title: TFT Cron — New set not onboarded" \
+              -H "Priority: high" -H "Tags: warning" \
+              -d "Set $LIVE_SET is live (Riot Data Dragon) but neither CommunityDragon nor MetaTFT has its catalog yet, so the site is still on Set $ACTIVE_SET." || true
+          fi
+
       - name: Refresh TFT Academy meta comps (non-fatal)
+        id: scrape
         # Re-scrape the expert guidance dataset (positioning / stage tips /
         # difficulty / late cap / carousel / augments tip) so the baked snapshot
         # stays current with the live meta. Non-fatal: if tftacademy.com is
@@ -102,6 +116,16 @@ jobs:
         run: python3 scripts/scrape_tftacademy.py --set "${TFT_ACTIVE_SET:-18}"
         env:
           TFT_ACTIVE_SET: ${{ env.TFT_ACTIVE_SET }}
+
+      - name: Alert — TFT Academy scrape failed
+        if: steps.scrape.outcome == 'failure'
+        env:
+          NTFY_TOPIC: ${{ vars.NTFY_TOPIC || 'tft-cron-alert' }}
+        run: |
+          curl -s -X POST "https://ntfy.sh/${NTFY_TOPIC}" \
+            -H "Title: TFT Cron — TFT Academy scrape failed" \
+            -H "Tags: warning" \
+            -d "Couldn't scrape TFT Academy comps for Set ${TFT_ACTIVE_SET}; the refresh is using the committed comp file (if any). The site may have changed its format." || true
 
       - name: Seed current set
         id: run
