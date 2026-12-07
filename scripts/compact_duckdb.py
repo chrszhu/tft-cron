@@ -6,7 +6,9 @@ Rewrites $DUCKDB_PATH (default <repo>/data/tft.duckdb) into a fresh, compacted
 file that:
   • keeps the operationally-needed tables (ladder_meta, challenger_players,
     meta_cache, archetype_boards) — everything the weekly current-set refresh
-    reads/writes and everything the static snapshots are built from, and
+    reads/writes and everything the static snapshots are built from — with
+    archetype_boards limited to the active set (finished sets' individual
+    boards aren't needed once their snapshot is saved), and
   • DROPS historical_insights (the ~160 MB bulk). That table is a transient
     staging area for the current-set crawl (its rows are copied into
     challenger_players.insights each run) and the historical set snapshots are
@@ -53,10 +55,15 @@ def main() -> int:
     refresh._conn = con
     refresh._ensure_schema()  # creates all 5 tables; historical_insights stays empty
 
+    # Raw boards are only needed while a set is live; a finished set's stats are
+    # already baked into public/data/snapshot_*_{N}.json in the app repo.
+    active = refresh.resolve_active_set()
+    where = {"archetype_boards": f"WHERE set_number = {int(active)}"}
+
     con.execute(f"ATTACH '{orig}' AS src (READ_ONLY)")
     for t in KEEP_TABLES:
         try:
-            con.execute(f"INSERT INTO {t} SELECT * FROM src.{t}")
+            con.execute(f"INSERT INTO {t} SELECT * FROM src.{t} {where.get(t, '')}")
         except Exception as exc:
             print(f"[compact] WARN copying {t}: {exc}")
     con.execute("DETACH src")
