@@ -37,8 +37,11 @@ import re
 import requests
 
 BASE = "https://tftacademy.com"
-# Any valid comp route returns the full guides array in its __data.json; the
-# tierlist index route works too and is the most stable.
+# JSON API the tierlist page itself loads ({"guides": [...]}, filtered by set).
+API_URL = f"{BASE}/api/tierlist/comps?set={{set}}"
+# The same response embedded in the server-rendered page (SvelteKit fetch cache).
+PAGE_URL = f"{BASE}/tierlist/comps"
+# Legacy: older site versions shipped the guides in the route's __data.json.
 DATA_URL = f"{BASE}/tierlist/comps/__data.json"
 UA = {"User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
       "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36"}
@@ -99,9 +102,36 @@ _CAMEL = re.compile(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
 _VARIANT_WORDS = {"ad", "ap", "base", "small", "melee", "ranged", "big"}
 
 
+# Exact apiName → display name for the scraped set (units, items, augments, incl.
+# alternate asset ids), from MetaTFT's per-set lookup. Filled in main(); when it's
+# unavailable we fall back to the heuristic below.
+_NAMES: dict = {}
+
+
+def _load_names(set_num: int) -> None:
+    url = f"https://data.metatft.com/lookups/TFTSet{set_num}_latest_en_us.json"
+    try:
+        lk = requests.get(url, headers={**UA, "Referer": "https://www.metatft.com/"},
+                          timeout=120).json()
+    except Exception as e:
+        print(f"[scrape] name lookup unavailable ({e}); using heuristic names")
+        return
+    for kind in ("units", "items", "augments"):
+        for e in lk.get(kind) or []:
+            name = e.get("name")
+            if not name:
+                continue
+            for api in [e.get("apiName"), *(e.get("assetNames") or [])]:
+                if api:
+                    _NAMES.setdefault(api, name)
+    print(f"[scrape] {len(_NAMES)} exact names from MetaTFT lookup")
+
+
 def _humanize(api: str) -> str:
     if not api:
         return ""
+    if api in _NAMES:
+        return _NAMES[api]
     s = api
     if s.startswith("DA_"):
         s = s[3:]
@@ -131,7 +161,7 @@ def _aug_display(api: str) -> tuple:
     parts = (api or "").split("_")
     if parts and parts[-1].lower() in ("silver", "gold", "prismatic"):
         tier = parts[-1].capitalize()
-    name = _humanize(api)
+    name = _NAMES.get(api) or _humanize(api)
     # Drop a trailing tier word left over from humanize (e.g. "Glass Cannon Silver").
     if tier:
         name = re.sub(rf"\s*{tier}$", "", name, flags=re.IGNORECASE).strip()
@@ -247,37 +277,69 @@ def _normalize(g: dict) -> dict:
     }
 
 
-def _latest_cdragon_set() -> int | None:
-    """Newest TFT set number CDragon publishes (so --set defaults to current)."""
+def _latest_set() -> int | None:
+    """Newest buildable live set (shared resolver), so --set defaults to current."""
     try:
-        data = _fetch_json("https://raw.communitydragon.org/latest/cdragon/tft/en_us.json")
-        nums = [s.get("number") for s in data.get("setData", []) if isinstance(s.get("number"), int)]
-        return max(nums) if nums else None
+        import sys
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        import set_config
+        return set_config.detect_latest_live_set()
     except Exception:
         return None
+
+
+def _fetch_guides(set_num: int) -> list:
+    """All TFT Academy guides for a set, trying the JSON API, then the guides
+    embedded in the server-rendered page, then the legacy __data.json route."""
+    try:
+        guides = _fetch_json(API_URL.format(set=set_num)).get("guides") or []
+        if guides:
+            print(f"[scrape] source: {API_URL.format(set=set_num)}")
+            return guides
+    except Exception as e:
+        print(f"[scrape] API fetch failed ({e})")
+    try:
+        resp = requests.get(PAGE_URL, headers=UA, timeout=30)
+        resp.raise_for_status()
+        for m in re.finditer(r"<script[^>]*data-sveltekit-fetched[^>]*>(.*?)</script>",
+                             resp.text, re.S):
+            body = json.loads(m.group(1)).get("body")
+            guides = (json.loads(body) if isinstance(body, str) else body or {}).get("guides") or []
+            if guides:
+                print(f"[scrape] source: {PAGE_URL} (embedded)")
+                return guides
+    except Exception as e:
+        print(f"[scrape] page fetch failed ({e})")
+    try:
+        guides = _resolve_svelte(_fetch_json(DATA_URL)).get("guides") or []
+        if guides:
+            print(f"[scrape] source: {DATA_URL}")
+        return guides
+    except Exception as e:
+        print(f"[scrape] __data.json fetch failed ({e})")
+    return []
 
 
 def main() -> None:
     ap = argparse.ArgumentParser(description="Scrape tftacademy.com team comps.")
     ap.add_argument("--set", type=int, default=None,
-                    help="TFT set number to keep (default: newest on CDragon, else 18)")
+                    help="TFT set number to keep (default: newest live set, else 18)")
     ap.add_argument("--out", default=None,
                     help="Output path (default: scripts/tftacademy_set<SET>.json)")
     args = ap.parse_args()
 
-    # Resolve set: explicit flag > TFT_ACTIVE_SET env > newest CDragon set > 18.
+    # Resolve set: explicit flag > TFT_ACTIVE_SET env > newest live set > 18.
     if args.set is None:
         env = os.environ.get("TFT_ACTIVE_SET", "").strip()
-        args.set = int(env) if env.isdigit() else (_latest_cdragon_set() or 18)
+        args.set = int(env) if env.isdigit() else (_latest_set() or 18)
     if not args.out:
         args.out = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                                 f"tftacademy_set{args.set}.json")
 
-    payload = _fetch_json(DATA_URL)
-    root = _resolve_svelte(payload)
-    guides = root.get("guides") or []
+    _load_names(args.set)
+    guides = _fetch_guides(args.set)
     if not guides:
-        raise SystemExit("no guides array found in __data.json")
+        raise SystemExit(f"no TFT Academy guides found for set {args.set}")
 
     selected = [_normalize(g) for g in guides if (g.get("set") == args.set)]
     # Best tier first (1 = S) so downstream matching prefers stronger comps;
