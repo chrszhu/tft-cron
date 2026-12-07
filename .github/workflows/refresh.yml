@@ -254,7 +254,7 @@ jobs:
             echo "DuckDB unchanged — nothing to commit."
           else
             git commit -m "state: DuckDB after refresh ($(date -u '+%Y-%m-%d %H:%M UTC'))"
-            git push && echo "Committed updated DuckDB state."
+            git pull --rebase origin "${GITHUB_REF_NAME}" && git push && echo "Committed updated DuckDB state."
           fi
 
   # ── Notify on key expiry, retry on timeout ───────────────────────────────────
