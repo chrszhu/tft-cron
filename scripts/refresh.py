@@ -87,6 +87,11 @@ CDRAGON_TIMEOUT = 120
 DDRAGON_VERSIONS_URL = "https://ddragon.leagueoflegends.com/api/versions.json"
 DDRAGON_CDN = "https://ddragon.leagueoflegends.com/cdn"
 METATFT_LOOKUP_URL = "https://data.metatft.com/lookups/TFTSet{set}_latest_en_us.json"
+# TFT Academy's public PocketBase API (champions/traits/items per set, with Team
+# Planner codes as hexIndex) and its CDN, which serves an icon for every id at
+# {TFTA_ASSETS}/{kind}/{apiName}.webp — including summons Data Dragon lacks.
+TFTA_RECORDS_URL = "https://api.tftacademy.com/api/collections/{coll}/records"
+TFTA_ASSETS = "https://assets.tftacademy.com"
 ALLOWED_TIERS = {"challenger", "grandmaster", "master"}
 MAX_RETRIES = 5
 BASE_DELAY = 1.0
@@ -220,15 +225,55 @@ def _metatft_lookup(set_num: int) -> Optional[dict]:
     return data
 
 
+_TFTA_RECORDS: dict = {}
+
+
+def _tfta_records(set_num: int) -> dict:
+    """TFT Academy's {champions, traits, items} for a set, each apiName → record.
+    Empty maps on failure."""
+    if set_num in _TFTA_RECORDS:
+        return _TFTA_RECORDS[set_num]
+    out: dict = {}
+    for kind, coll in (("champions", "better_champions"), ("traits", "better_traits"),
+                       ("items", "better_items")):
+        recs: dict = {}
+        page = 1
+        try:
+            while True:
+                r = requests.get(TFTA_RECORDS_URL.format(coll=coll), timeout=FETCH_TIMEOUT,
+                                 params={"perPage": 500, "page": page, "filter": f"(set={set_num})"})
+                r.raise_for_status()
+                d = r.json()
+                for rec in d.get("items") or []:
+                    if rec.get("apiName"):
+                        recs[rec["apiName"]] = rec
+                if page >= (d.get("totalPages") or 1):
+                    break
+                page += 1
+        except Exception as e:
+            print(f"[tfta] {coll} for Set {set_num} unavailable ({e})")
+            recs = {}
+        out[kind] = recs
+    _TFTA_RECORDS[set_num] = out
+    return out
+
+
+def _tfta_icon(kind: str, api: str) -> str:
+    """TFT Academy CDN icon; kind ∈ items | augments | traits | champions."""
+    folder = "champions/champion_icons" if kind == "champions" else kind
+    return f"{TFTA_ASSETS}/{folder}/{api}.webp"
+
+
 def detect_latest_live_set() -> Optional[int]:
     """Newest set we can actually build: CDragon's newest, or a newer live set from
-    Data Dragon when MetaTFT's lookup can stand in for the missing CDragon catalog."""
+    Data Dragon when MetaTFT's lookup or TFT Academy can stand in for the missing
+    CDragon catalog."""
     cd = detect_latest_cdragon_set()
     dd = detect_latest_ddragon_set()
     if dd and (cd is None or dd > cd):
-        if _metatft_lookup(dd):
+        if _metatft_lookup(dd) or len(_tfta_records(dd).get("champions") or {}) >= 20:
             print(f"[set] Set {dd} is live (Data Dragon) but not on CDragon ({cd}); "
-                  f"using the MetaTFT + Data Dragon catalog fallback")
+                  f"using the MetaTFT / TFT Academy catalog fallback")
             return dd
         print(f"[set] WARNING: Set {dd} is live (Data Dragon) but no catalog source "
               f"has it yet; staying on Set {cd}")
@@ -469,14 +514,19 @@ def _render_metatft_desc(desc: str, curve: Optional[dict]) -> str:
 
 
 def _metatft_as_cdragon(active_set: int) -> Optional[tuple]:
-    """(data, set_data) shaped like CDragon's TFT payload, built from MetaTFT's
-    lookup + Data Dragon icons — for a set CDragon hasn't published yet."""
-    lk = _metatft_lookup(active_set)
-    if not lk:
+    """(data, set_data) shaped like CDragon's TFT payload, for a set CDragon hasn't
+    published yet. Entries come from MetaTFT's lookup (or TFT Academy's records if
+    MetaTFT is down); icons from TFT Academy's CDN, then Data Dragon."""
+    lk = _metatft_lookup(active_set) or {}
+    ta = _tfta_records(active_set)
+    if not lk and not ta.get("champions"):
         return None
     dd = _ddragon_tft()
+    ta_kind = {"item": "items", "trait": "traits", "champion": "champions"}
 
     def icon(kind: str, api: str) -> Optional[str]:
+        if kind == "augments" or api in (ta.get(ta_kind.get(kind, "")) or {}):
+            return _tfta_icon(ta_kind.get(kind, kind), api)
         img = ((dd.get(kind) or {}).get(api) or {}).get("image") or {}
         fname = img.get("icon") if kind == "champion" else img.get("full")
         if not (fname and img.get("group") and dd.get("version")):
@@ -485,7 +535,7 @@ def _metatft_as_cdragon(active_set: int) -> Optional[tuple]:
 
     rarity_tier = {"silver": 1, "gold": 2, "prismatic": 3}
     items: list = []
-    for it in lk.get("items") or []:
+    for it in lk.get("items") or list((ta.get("items") or {}).values()):
         api = it.get("apiName") or ""
         items.append({
             "apiName": api, "name": it.get("name") or "", "icon": icon("item", api),
@@ -501,13 +551,19 @@ def _metatft_as_cdragon(active_set: int) -> Optional[tuple]:
         })
         augments.append({"apiName": api, "name": a.get("name") or "", "iconPath": ic,
                          "tier": rarity_tier.get((a.get("rarity") or "").lower())})
-    # Alternate forms (Elise spider, Nidalee cougar, …) aren't in Data Dragon under
-    # their own ids; reuse the base form's icon by display name.
-    icon_by_name = {}
+    units = lk.get("units") or [
+        {"apiName": c["apiName"], "name": c.get("name"), "cost": c.get("cost", 0),
+         "stats": {"range": (c.get("stats") or {}).get("range")}}
+        for c in (ta.get("champions") or {}).values()]
+    # Alternate forms (Elise spider, Nidalee cougar, Baron's instruments, …) may
+    # lack an icon under their own id; reuse the base form's icon by display name.
+    icon_by_name: dict = {}
+    for cid, c in (ta.get("champions") or {}).items():
+        icon_by_name.setdefault(c.get("name") or "", icon("champion", cid))
     for cid, c in (dd.get("champion") or {}).items():
         icon_by_name.setdefault(c.get("name") or "", icon("champion", cid))
     champions: list = []
-    for u in lk.get("units") or []:
+    for u in units:
         api = u.get("apiName") or ""
         aliases = [api, *(u.get("assetNames") or [])]
         ic = (next((i for i in (icon("champion", x) for x in aliases) if i), None)
@@ -520,7 +576,7 @@ def _metatft_as_cdragon(active_set: int) -> Optional[tuple]:
                 champions.append({**base, "apiName": alias})
     traits = [{"apiName": t.get("apiName") or "", "name": t.get("name") or "",
                "icon": icon("trait", t.get("apiName") or "")}
-              for t in lk.get("traits") or []]
+              for t in lk.get("traits") or list((ta.get("traits") or {}).values())]
     set_data = {"number": active_set, "traits": traits, "champions": champions}
     return {"items": items, "augments": augments, "setData": [set_data]}, set_data
 
@@ -543,7 +599,7 @@ def _fetch_catalog(active_set: int) -> dict:
         fallback = _metatft_as_cdragon(active_set)
         if fallback:
             print(f"[catalog] Set {active_set} not on CDragon — using MetaTFT lookup "
-                  f"+ Data Dragon icons")
+                  f"+ TFT Academy / Data Dragon icons")
             data, set_data = fallback
         elif data is None:
             print("[catalog] WARNING: no catalog source available, names may be humanized")
@@ -688,6 +744,13 @@ def _fetch_team_planner(active_set: int) -> dict:
             if name and str(code).isdigit() and int(code) > 0:
                 code_by_name.setdefault(_norm_key(name), int(code))
         source = "MetaTFT"
+    if not code_by_name:
+        # TFT Academy's hexIndex is the same code (verified 94/94 vs MetaTFT, Set 19).
+        for c in (_tfta_records(active_set).get("champions") or {}).values():
+            name, hx = c.get("name") or "", str(c.get("hexIndex") or "")
+            if name and re.fullmatch(r"[0-9A-Fa-f]{1,3}", hx) and int(hx, 16) > 0:
+                code_by_name.setdefault(_norm_key(name), int(hx, 16))
+        source = "TFT Academy"
     print(f"[teamplanner] {len(code_by_name)} champion codes for set {active_set} ({source})")
     return code_by_name
 
