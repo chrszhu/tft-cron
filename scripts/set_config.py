@@ -36,6 +36,7 @@ DDRAGON_VERSIONS_URL = "https://ddragon.leagueoflegends.com/api/versions.json"
 DDRAGON_CDN = "https://ddragon.leagueoflegends.com/cdn"
 METATFT_LOOKUP_URL = "https://data.metatft.com/lookups/TFTSet{set}_latest_en_us.json"
 METATFT_HEADERS = {"User-Agent": "Mozilla/5.0", "Referer": "https://www.metatft.com/"}
+TFTA_RECORDS_URL = "https://api.tftacademy.com/api/collections/{coll}/records"
 DEFAULT_ACTIVE_SET = 18
 
 
@@ -95,11 +96,24 @@ def metatft_lookup_available(set_num: int) -> bool:
         return False
 
 
+def tftacademy_catalog_available(set_num: int) -> bool:
+    """Whether TFT Academy's API lists champions for the set."""
+    if requests is None:
+        return False
+    try:
+        r = requests.get(TFTA_RECORDS_URL.format(coll="better_champions"), timeout=30,
+                         params={"perPage": 1, "filter": f"(set={set_num})"})
+        return r.ok and (r.json().get("totalItems") or 0) >= 20
+    except Exception:
+        return False
+
+
 def detect_latest_live_set() -> Optional[int]:
     """Newest set we can build (mirrors refresh.detect_latest_live_set)."""
     cd = detect_latest_cdragon_set()
     dd = detect_latest_ddragon_set()
-    if dd and (cd is None or dd > cd) and metatft_lookup_available(dd):
+    if dd and (cd is None or dd > cd) and (
+            metatft_lookup_available(dd) or tftacademy_catalog_available(dd)):
         return dd
     return cd
 
