@@ -172,12 +172,13 @@ def main() -> None:
         sys.exit(1)
 
     # GUARD: we need a catalog for the set — CDragon, or (while CDragon lags a
-    # launch) MetaTFT's lookup for a set Data Dragon shows live.
+    # launch) MetaTFT's lookup / TFT Academy for a set Data Dragon shows live.
     info = _set_info(live, target)
-    if (not info or not info["champions"]) and ddragon_set == target \
-            and set_config.metatft_lookup_available(target):
+    if (not info or not info["champions"]) and ddragon_set == target and (
+            set_config.metatft_lookup_available(target)
+            or set_config.tftacademy_catalog_available(target)):
         print(f"Set {target} is live but not on CDragon yet — the pipeline will use the "
-              f"MetaTFT + Data Dragon catalog fallback.")
+              f"MetaTFT / TFT Academy catalog fallback.")
         info = {"name": f"Set {target}", "champions": "fallback"}
     if not info or not info["champions"]:
         print(f"\n⛔ Set {target} is NOT published on CommunityDragon (live) yet.")
