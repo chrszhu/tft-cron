@@ -198,6 +198,13 @@ jobs:
           r._export_static_snapshot("na1", "challenger", aset)
           '
 
+      # Current set's Early Boards (TFT Academy openers ranked by this run's
+      # snapshot). Older sets' files in the app repo are never touched.
+      - name: Build Early Boards (non-fatal)
+        if: always()
+        continue-on-error: true
+        run: python3 scripts/build_early_boards.py --set "${TFT_ACTIVE_SET}"
+
       - name: Push snapshot to private app repo
         if: success()
         env:
@@ -227,6 +234,8 @@ jobs:
           mkdir -p _app/public/data
           cp public/data/snapshot_*.json _app/public/data/ 2>/dev/null || true
           cp public/data/sets_*.json     _app/public/data/ 2>/dev/null || true
+          cp public/data/early_boards_[0-9]*.json _app/public/data/ 2>/dev/null || true
+          python3 scripts/build_early_boards.py --index-only _app/public/data || true
           cd _app
           git config user.name  "tft-orchestrator[bot]"
           git config user.email "tft-orchestrator[bot]@users.noreply.github.com"
